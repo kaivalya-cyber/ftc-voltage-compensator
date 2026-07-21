@@ -31,7 +31,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # Cache key includes `jdk${{ matrix.java }}` so per-JDK caches don't
       # bleed into each other; restore-keys fall back to a generic
