@@ -13,16 +13,37 @@ import org.firstinspires.ftc.robotcore.external.Telemetry;
  */
 public class VoltageCompensator {
 
-    // ── Named constants (tune these during practice) ──────────────────────
+    /**
+     * Drive curve shaping options for drive power compensation.
+     */
+    public enum DriveCurve {
+        /** Direct linear pass-through without input shaping. */
+        LINEAR,
+        /** Cubic curve blending cubic response with linear output for fine low-speed control. */
+        CUBIC,
+        /** Exponential response curve for smooth acceleration feel. */
+        EXPONENTIAL
+    }
 
-    /** Battery voltage we design around (fresh 12V lead-acid). */
-    private static final double NOMINAL_VOLTAGE = 12.0;
+    // ── Named constants & Default tuning parameters ──────────────────────
 
-    /** Below this voltage we enter brownout protection (cap powers at 0.5). */
-    private static final double BROWNOUT_THRESHOLD = 10.5;
+    /** Default battery voltage we design around (fresh 12V lead-acid). */
+    public static final double DEFAULT_NOMINAL_VOLTAGE = 12.0;
 
-    /** Absolute max multiplier for any motor power (prevents burning motors). */
-    private static final double MAX_SAG_COMPENSATION = 1.4;
+    /** Default voltage below which brownout protection caps powers (10.5V). */
+    public static final double DEFAULT_BROWNOUT_THRESHOLD = 10.5;
+
+    /** Default absolute max multiplier for motor power (1.4). */
+    public static final double DEFAULT_MAX_SAG_COMPENSATION = 1.4;
+
+    /** Default maximum compensation cap for continuous-rotation servos (1.15). */
+    public static final double DEFAULT_MAX_SERVO_COMPENSATION = 1.15;
+
+    /** Default gain for predictive trend correction (0.08). */
+    public static final double DEFAULT_TREND_CORRECTION_GAIN = 0.08;
+
+    /** Default brownout power scale factor (0.5). */
+    public static final double DEFAULT_BROWNOUT_CAP = 0.5;
 
     /** Number of raw samples in the smoothing circular buffer. */
     private static final int ROLLING_WINDOW_SIZE = 20;
@@ -33,11 +54,15 @@ public class VoltageCompensator {
      */
     private static final int TREND_WINDOW_SIZE = 100;
 
-    /** Gain for the predictive trend correction (applied to V/sec slope). */
-    private static final double TREND_CORRECTION_GAIN = 0.08;
+    // ── Tunable Configuration Properties ──────────────────────────────────
 
-    /** Servo compensation is clamped tighter to avoid jitter on position servos. */
-    private static final double MAX_SERVO_COMPENSATION = 1.15;
+    private double nominalVoltage = DEFAULT_NOMINAL_VOLTAGE;
+    private double brownoutThreshold = DEFAULT_BROWNOUT_THRESHOLD;
+    private double maxSagCompensation = DEFAULT_MAX_SAG_COMPENSATION;
+    private double maxServoCompensation = DEFAULT_MAX_SERVO_COMPENSATION;
+    private double trendCorrectionGain = DEFAULT_TREND_CORRECTION_GAIN;
+    private double brownoutCap = DEFAULT_BROWNOUT_CAP;
+    private DriveCurve driveCurve = DriveCurve.CUBIC;
 
     // ── Circular buffer state ─────────────────────────────────────────────
 
@@ -49,21 +74,41 @@ public class VoltageCompensator {
     private int trendHead;
     private int trendCount;
 
-    // ── Internal state ────────────────────────────────────────────────────
+    // ── Internal state & Battery Statistics ───────────────────────────────
 
+    private double rawVoltage;
     private double smoothedVoltage;
     private double trendSlope;
     private double compensationFactor;
     private boolean brownoutActive;
-    private boolean applyDriveCurve;
+
+    private double minVoltage;
+    private double maxVoltage;
+    private long sampleCount;
 
     /**
-     * @param applyDriveCurve whether to apply a cubic shaping curve to drive
-     *                        inputs before compensating (improves low-speed
-     *                        driver feel). Set true for driver-controlled teleop.
+     * Default constructor with CUBIC drive curve shaping enabled.
+     */
+    public VoltageCompensator() {
+        this(DriveCurve.CUBIC);
+    }
+
+    /**
+     * Legacy boolean constructor for backwards compatibility.
+     *
+     * @param applyDriveCurve true for CUBIC drive curve shaping, false for LINEAR.
      */
     public VoltageCompensator(boolean applyDriveCurve) {
-        this.applyDriveCurve = applyDriveCurve;
+        this(applyDriveCurve ? DriveCurve.CUBIC : DriveCurve.LINEAR);
+    }
+
+    /**
+     * Constructor specifying drive curve shaping mode.
+     *
+     * @param driveCurve shaping mode for drive commands.
+     */
+    public VoltageCompensator(DriveCurve driveCurve) {
+        setDriveCurve(driveCurve);
 
         rollingBuffer = new double[ROLLING_WINDOW_SIZE];
         rollingHead = 0;
@@ -73,11 +118,76 @@ public class VoltageCompensator {
         trendHead = 0;
         trendCount = 0;
 
-        smoothedVoltage = NOMINAL_VOLTAGE;
+        rawVoltage = nominalVoltage;
+        smoothedVoltage = nominalVoltage;
         trendSlope = 0.0;
         compensationFactor = 1.0;
         brownoutActive = false;
+
+        minVoltage = Double.MAX_VALUE;
+        maxVoltage = -Double.MAX_VALUE;
+        sampleCount = 0;
     }
+
+    // ── Getters and Setters for Tunable Parameters ────────────────────────
+
+    public double getNominalVoltage() { return nominalVoltage; }
+    public void setNominalVoltage(double nominalVoltage) {
+        if (nominalVoltage <= 0) {
+            throw new IllegalArgumentException("Nominal voltage must be positive");
+        }
+        this.nominalVoltage = nominalVoltage;
+    }
+
+    public double getBrownoutThreshold() { return brownoutThreshold; }
+    public void setBrownoutThreshold(double brownoutThreshold) {
+        if (brownoutThreshold <= 0) {
+            throw new IllegalArgumentException("Brownout threshold must be positive");
+        }
+        this.brownoutThreshold = brownoutThreshold;
+    }
+
+    public double getMaxSagCompensation() { return maxSagCompensation; }
+    public void setMaxSagCompensation(double maxSagCompensation) {
+        if (maxSagCompensation < 1.0) {
+            throw new IllegalArgumentException("Max sag compensation must be >= 1.0");
+        }
+        this.maxSagCompensation = maxSagCompensation;
+    }
+
+    public double getMaxServoCompensation() { return maxServoCompensation; }
+    public void setMaxServoCompensation(double maxServoCompensation) {
+        if (maxServoCompensation < 1.0) {
+            throw new IllegalArgumentException("Max servo compensation must be >= 1.0");
+        }
+        this.maxServoCompensation = maxServoCompensation;
+    }
+
+    public double getTrendCorrectionGain() { return trendCorrectionGain; }
+    public void setTrendCorrectionGain(double gain) {
+        if (gain < 0) {
+            throw new IllegalArgumentException("Trend correction gain must be non-negative");
+        }
+        this.trendCorrectionGain = gain;
+    }
+
+    public double getBrownoutCap() { return brownoutCap; }
+    public void setBrownoutCap(double brownoutCap) {
+        if (brownoutCap < 0.0 || brownoutCap > 1.0) {
+            throw new IllegalArgumentException("Brownout cap must be between 0.0 and 1.0");
+        }
+        this.brownoutCap = brownoutCap;
+    }
+
+    public DriveCurve getDriveCurve() { return driveCurve; }
+    public final void setDriveCurve(DriveCurve driveCurve) {
+        if (driveCurve == null) {
+            throw new IllegalArgumentException("Drive curve cannot be null");
+        }
+        this.driveCurve = driveCurve;
+    }
+
+    // ── Update Logic ──────────────────────────────────────────────────────
 
     /**
      * Call once per loop cycle FIRST, before any compensate*() calls.
@@ -93,14 +203,25 @@ public class VoltageCompensator {
      * and sensor-missing warnings to the provided Telemetry instance.
      */
     public void update(VoltageSensor sensor, Telemetry telemetry) {
-        double rawVoltage = NOMINAL_VOLTAGE;
+        double vRead = nominalVoltage;
 
         if (sensor == null) {
             if (telemetry != null) {
                 telemetry.addData("WARNING", "No voltage sensor found — compensation disabled");
             }
         } else {
-            rawVoltage = sensor.getVoltage();
+            vRead = sensor.getVoltage();
+        }
+
+        this.rawVoltage = vRead;
+        this.sampleCount++;
+
+        // Track min and max raw voltage statistics
+        if (vRead < minVoltage) {
+            minVoltage = vRead;
+        }
+        if (vRead > maxVoltage) {
+            maxVoltage = vRead;
         }
 
         // ── Rolling average ───────────────────────────────────────────────
@@ -108,13 +229,13 @@ public class VoltageCompensator {
         // cold-start ramp-up artifact where the average slowly climbs.
         if (rollingCount == 0) {
             for (int i = 0; i < ROLLING_WINDOW_SIZE; i++) {
-                rollingBuffer[i] = rawVoltage;
+                rollingBuffer[i] = vRead;
             }
             rollingHead = 0;
             rollingCount = ROLLING_WINDOW_SIZE;
         }
 
-        rollingBuffer[rollingHead] = rawVoltage;
+        rollingBuffer[rollingHead] = vRead;
         rollingHead = (rollingHead + 1) % ROLLING_WINDOW_SIZE;
 
         double sum = 0.0;
@@ -137,21 +258,20 @@ public class VoltageCompensator {
         // Base: scale power inversely with voltage so torque stays constant.
         // Trend correction: if voltage is dropping, add a small extra boost
         // pre-emptively so the driver never feels the sag.
-        compensationFactor = NOMINAL_VOLTAGE / smoothedVoltage + (-trendSlope * TREND_CORRECTION_GAIN);
-        compensationFactor = Range.clip(compensationFactor, 1.0, MAX_SAG_COMPENSATION);
+        compensationFactor = nominalVoltage / smoothedVoltage + (-trendSlope * trendCorrectionGain);
+        compensationFactor = Range.clip(compensationFactor, 1.0, maxSagCompensation);
 
         // ── Brownout detection ────────────────────────────────────────────
-        brownoutActive = smoothedVoltage < BROWNOUT_THRESHOLD;
+        brownoutActive = smoothedVoltage < brownoutThreshold;
         if (brownoutActive && telemetry != null) {
-            telemetry.addData("BROWNOUT", "Voltage %.2fV below threshold! Motors capped at 50%%",
-                              smoothedVoltage);
+            telemetry.addData("BROWNOUT", "Voltage %.2fV below threshold! Motors capped at %.0f%%",
+                              smoothedVoltage, brownoutCap * 100);
         }
     }
 
     /**
      * Shaped drive power with voltage compensation.
-     * Applies an optional cubic curve for better low-speed driver feel before
-     * compensating.
+     * Applies drive curve shaping before compensating based on configured {@link DriveCurve}.
      *
      * @param rawPower gamepad stick value in [-1.0, 1.0]
      * @return compensated power in [-1.0, 1.0]
@@ -159,17 +279,22 @@ public class VoltageCompensator {
     public double compensateDrive(double rawPower) {
         double power = rawPower;
 
-        // Cubic shaping: blends raw^3 (fine near zero) with raw (full range)
-        // so the driver gets finer control at low speeds without losing top
-        // end authority.
-        if (applyDriveCurve) {
-            power = Math.pow(rawPower, 3) * 0.3 + rawPower * 0.7;
+        switch (driveCurve) {
+            case CUBIC:
+                power = Math.pow(rawPower, 3) * 0.3 + rawPower * 0.7;
+                break;
+            case EXPONENTIAL:
+                power = Math.signum(rawPower) * (Math.exp(Math.abs(rawPower)) - 1.0) / (Math.E - 1.0);
+                break;
+            case LINEAR:
+            default:
+                break;
         }
 
         double compensated = power * compensationFactor;
 
         if (brownoutActive) {
-            compensated *= 0.5;
+            compensated *= brownoutCap;
         }
 
         return Range.clip(compensated, -1.0, 1.0);
@@ -177,7 +302,7 @@ public class VoltageCompensator {
 
     /**
      * Voltage-compensated power for non-drive DC motors (arm, lift, intake…).
-     * Same full compensation as drive but without the cubic shaping curve.
+     * Same full compensation as drive but without the drive curve shaping.
      *
      * @param rawPower desired motor power in [-1.0, 1.0]
      * @return compensated power in [-1.0, 1.0]
@@ -186,7 +311,7 @@ public class VoltageCompensator {
         double compensated = rawPower * compensationFactor;
 
         if (brownoutActive) {
-            compensated *= 0.5;
+            compensated *= brownoutCap;
         }
 
         return Range.clip(compensated, -1.0, 1.0);
@@ -194,7 +319,7 @@ public class VoltageCompensator {
 
     /**
      * Compensation for continuous-rotation servos.
-     * Uses a narrower compensation cap (1.15 instead of MAX_SAG_COMPENSATION)
+     * Uses a narrower compensation cap (maxServoCompensation)
      * because position servos jitter when over-driven.  Regular (non-CR)
      * servos should NOT be compensated at all — their internal PID handles
      * voltage variation internally.
@@ -203,18 +328,18 @@ public class VoltageCompensator {
      * @return compensated power in [-1.0, 1.0]
      */
     public double compensateServo(double rawPower) {
-        double servoFactor = Range.clip(compensationFactor, 1.0, MAX_SERVO_COMPENSATION);
+        double servoFactor = Range.clip(compensationFactor, 1.0, maxServoCompensation);
         double compensated = rawPower * servoFactor;
 
         if (brownoutActive) {
-            compensated *= 0.5;
+            compensated *= brownoutCap;
         }
 
         return Range.clip(compensated, -1.0, 1.0);
     }
 
     /**
-     * Resets all internal state (buffers, smoothed voltage, trend, brownout).
+     * Resets all internal state (buffers, smoothed voltage, trend, brownout, statistics).
      * Call when re-initializing the OpMode (e.g. between TeleOp restarts)
      * so stale readings from a previous run don't carry over.
      */
@@ -223,13 +348,20 @@ public class VoltageCompensator {
         rollingCount = 0;
         trendHead = 0;
         trendCount = 0;
-        smoothedVoltage = NOMINAL_VOLTAGE;
+        rawVoltage = nominalVoltage;
+        smoothedVoltage = nominalVoltage;
         trendSlope = 0.0;
         compensationFactor = 1.0;
         brownoutActive = false;
+        minVoltage = Double.MAX_VALUE;
+        maxVoltage = -Double.MAX_VALUE;
+        sampleCount = 0;
     }
 
-    // ── Telemetry helpers ─────────────────────────────────────────────────
+    // ── Telemetry and Statistics helpers ─────────────────────────────────
+
+    /** Returns the most recent raw voltage reading (V). */
+    public double getRawVoltage() { return rawVoltage; }
 
     /** Returns the current smoothed voltage (V). */
     public double getVoltage() { return smoothedVoltage; }
@@ -237,11 +369,35 @@ public class VoltageCompensator {
     /** Returns the voltage trend (V/sec); negative means sagging. */
     public double getTrend() { return trendSlope; }
 
-    /** Returns the current compensation multiplier [1.0 … MAX_SAG_COMPENSATION]. */
+    /** Returns the current compensation multiplier [1.0 … maxSagCompensation]. */
     public double getCompensationFactor() { return compensationFactor; }
 
     /** Returns true when brownout protection is active. */
     public boolean isBrownoutProtected() { return brownoutActive; }
+
+    /** Returns minimum raw voltage recorded since initialization or reset. */
+    public double getMinVoltage() { return sampleCount > 0 ? minVoltage : nominalVoltage; }
+
+    /** Returns maximum raw voltage recorded since initialization or reset. */
+    public double getMaxVoltage() { return sampleCount > 0 ? maxVoltage : nominalVoltage; }
+
+    /** Returns total number of voltage samples processed since initialization or reset. */
+    public long getSampleCount() { return sampleCount; }
+
+    /**
+     * Writes standard voltage compensator metrics to the provided Telemetry instance.
+     *
+     * @param telemetry Telemetry instance to update
+     */
+    public void logTelemetry(Telemetry telemetry) {
+        if (telemetry == null) return;
+        telemetry.addData("Voltage (raw)",    "%.2f V", rawVoltage);
+        telemetry.addData("Voltage (smoothed)","%.2f V", smoothedVoltage);
+        telemetry.addData("Voltage (min/max)", "%.2f V / %.2f V", getMinVoltage(), getMaxVoltage());
+        telemetry.addData("Trend",            "%.2f V/sec", trendSlope);
+        telemetry.addData("Comp factor",      "%.2fx", compensationFactor);
+        telemetry.addData("Brownout",         brownoutActive ? "YES" : "NO");
+    }
 
     // ── Private helpers ───────────────────────────────────────────────────
 

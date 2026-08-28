@@ -28,17 +28,17 @@ torque back to the nominal 12 V reference.
 stateDiagram-v2
     [*] --> Init
     Init --> Nominal: first update()
-    Nominal --> Brownout: smoothedVoltage < 10.5 V
-    Brownout --> Nominal: smoothedVoltage >= 10.5 V
-    Nominal --> Nominal: factor = 12.0 / smoothedVoltage - 0.08 * trendSlope (clip 1.0 .. 1.4)
-    Brownout --> Brownout: every output *= 0.5
+    Nominal --> Brownout: smoothedVoltage < brownoutThreshold
+    Brownout --> Nominal: smoothedVoltage >= brownoutThreshold
+    Nominal --> Nominal: factor = nominalVoltage / smoothedVoltage - gain * trendSlope (clip 1.0 .. maxSagCompensation)
+    Brownout --> Brownout: every output *= brownoutCap
 ```
 
 The state is **fully determined by the most recent smoothed voltage**:
 
-* `smoothedVoltage >= 10.5 V` → **Nominal** (compensated output, no cap).
-* `smoothedVoltage <  10.5 V` → **Brownout** (output halved; factor still
-  computed, but the 0.5 multiplier dominates).
+* `smoothedVoltage >= brownoutThreshold` → **Nominal** (compensated output, no cap).
+* `smoothedVoltage <  brownoutThreshold` → **Brownout** (output scaled by `brownoutCap`; factor still
+  computed, but the `brownoutCap` multiplier dominates).
 
 `compensationFactor` itself is always in `[1.0, MAX_SAG_COMPENSATION]`,
 i.e. `[1.0, 1.4]`.  Below nominal voltage, the factor grows linearly; the
@@ -99,11 +99,11 @@ hard-coded `SAMPLES_PER_SECOND` constant).
 A single op-mode typically mixes three output channels, each with a
 different compensating path:
 
-| Channel                   | Method              | Curve applied? | Cap applied? | Brownout halved? |
+| Channel                   | Method              | Curve applied? | Cap applied? | Brownout scaled? |
 |---------------------------|---------------------|----------------|--------------|------------------|
-| Mecanum drive (low speed) | `compensateDrive`   | yes (cubic)    | yes          | yes              |
-| Non-drive DC motor        | `compensateMotor`   | no             | yes          | yes              |
-| Continuous-rotation servo | `compensateServo`   | no             | yes (tighter) | yes             |
+| Mecanum drive (low speed) | `compensateDrive`   | yes (configurable DriveCurve) | yes | yes (`brownoutCap`) |
+| Non-drive DC motor        | `compensateMotor`   | no             | yes          | yes (`brownoutCap`) |
+| Continuous-rotation servo | `compensateServo`   | no             | yes (tighter) | yes (`brownoutCap`) |
 | Position servo (claw)     | **NOT compensated** | —              | —            | —                |
 
 Position servos have an internal PID that handles voltage variation
