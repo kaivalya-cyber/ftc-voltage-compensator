@@ -49,8 +49,8 @@ public class VoltageCompensatedTeleOp extends LinearOpMode {
         batterySensor = hardwareMap.voltageSensor.iterator().next();
 
         // ── Compensator ───────────────────────────────────────────────────
-        // applyDriveCurve = true — enables cubic shaping for better feel
-        compensator = new VoltageCompensator(true);
+        // Configure compensator with CUBIC drive curve shaping
+        compensator = new VoltageCompensator(VoltageCompensator.DriveCurve.CUBIC);
 
         telemetry.addData("Status", "Initialized — waiting for start");
         telemetry.update();
@@ -64,7 +64,7 @@ public class VoltageCompensatedTeleOp extends LinearOpMode {
             compensator.update(batterySensor, telemetry);
 
             // ──────────────────────────────────────────────────────────────
-            // 2. Drivetrain — use compensateDrive for the cubic + voltage
+            // 2. Drivetrain — use compensateDrive for the shaped + voltage
             // ──────────────────────────────────────────────────────────────
             double drive   = -gamepad1.left_stick_y;   // forward/back
             double strafe  =  gamepad1.left_stick_x;   // left/right
@@ -82,7 +82,7 @@ public class VoltageCompensatedTeleOp extends LinearOpMode {
             rightBack.setPower(compensator.compensateDrive(rb));
 
             // ──────────────────────────────────────────────────────────────
-            // 3. Arm motor — use compensateMotor (no cubic shaping)
+            // 3. Arm motor — use compensateMotor (no drive curve shaping)
             // ──────────────────────────────────────────────────────────────
             double armPower = -gamepad2.left_stick_y;
             armMotor.setPower(compensator.compensateMotor(armPower));
@@ -102,13 +102,9 @@ public class VoltageCompensatedTeleOp extends LinearOpMode {
             intakeServo.setPower(compensator.compensateServo(intakePower));
 
             // ──────────────────────────────────────────────────────────────
-            // 5. Telemetry
+            // 5. Telemetry — using built-in logTelemetry helper
             // ──────────────────────────────────────────────────────────────
-            telemetry.addData("Voltage (raw)",    "%.2f V", batterySensor.getVoltage());
-            telemetry.addData("Voltage (smoothed)","%.2f V", compensator.getVoltage());
-            telemetry.addData("Trend",            "%.2f V/sec", compensator.getTrend());
-            telemetry.addData("Comp factor",      "%.2fx", compensator.getCompensationFactor());
-            telemetry.addData("Brownout",         compensator.isBrownoutProtected() ? "YES" : "NO");
+            compensator.logTelemetry(telemetry);
             telemetry.update();
         }
     }

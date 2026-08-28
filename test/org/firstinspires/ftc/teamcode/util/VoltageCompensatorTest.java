@@ -55,6 +55,15 @@ public class VoltageCompensatorTest {
         }
     }
 
+    private static void assertEqual(String name, Object got, Object want) {
+        if (got == null ? want != null : !got.equals(want)) {
+            failed++;
+            System.out.printf(Locale.ROOT, "FAIL %s: got %s, want %s%n", name, got, want);
+        } else {
+            passed++;
+        }
+    }
+
     private static void assertHas(String name, boolean got, String label) {
         if (got) {
             passed++;
@@ -62,6 +71,16 @@ public class VoltageCompensatorTest {
             failed++;
             System.out.printf(Locale.ROOT, "FAIL %s: expected label \"%s\" to be present%n",
                               name, label);
+        }
+    }
+
+    private static void assertThrows(String name, Runnable runnable) {
+        try {
+            runnable.run();
+            failed++;
+            System.out.printf(Locale.ROOT, "FAIL %s: expected IllegalArgumentException%n", name);
+        } catch (IllegalArgumentException e) {
+            passed++;
         }
     }
 
@@ -129,6 +148,15 @@ public class VoltageCompensatorTest {
         testTrendRegressionDetectsRising();
 
         testResetRestoresInitialState();
+
+        // ── New feature tests ──────────────────────────────────────────────
+        testDynamicParametersGettersSetters();
+        testParameterValidation();
+        testDriveCurveExponential();
+        testDriveCurveLinear();
+        testCustomBrownoutCap();
+        testBatteryStatisticsTracking();
+        testLogTelemetryHelper();
 
         report();
     }
@@ -352,6 +380,7 @@ public class VoltageCompensatorTest {
         assertClose("reset: compFactor back to 1.0", c.getCompensationFactor(), 1.0);
         assertClose("reset: trend back to 0", c.getTrend(), 0.0);
         assertEqual("reset: brownout cleared", c.isBrownoutProtected(), false);
+        assertEqual("reset: sampleCount back to 0", c.getSampleCount(), 0L);
 
         // A subsequent update should work normally (not crash, not NaN).
         c.update(new FakeSensor(12.0));
@@ -370,6 +399,107 @@ public class VoltageCompensatorTest {
         // \u2014 absorbs the rolling-buffer lag, not a real defect.
         assertClose("trend slope \u2248 +0.3 V/sec for 0.01 V/sample rise at 30 Hz \u00b1 0.05 lag tolerance",
                     trend, 0.3, 0.05);
+    }
+
+    // ── New feature tests implementation ──────────────────────────────
+
+    private static void testDynamicParametersGettersSetters() {
+        VoltageCompensator c = new VoltageCompensator();
+
+        c.setNominalVoltage(13.0);
+        assertClose("custom nominal voltage", c.getNominalVoltage(), 13.0);
+
+        c.setBrownoutThreshold(10.0);
+        assertClose("custom brownout threshold", c.getBrownoutThreshold(), 10.0);
+
+        c.setMaxSagCompensation(1.5);
+        assertClose("custom max sag comp", c.getMaxSagCompensation(), 1.5);
+
+        c.setMaxServoCompensation(1.2);
+        assertClose("custom max servo comp", c.getMaxServoCompensation(), 1.2);
+
+        c.setTrendCorrectionGain(0.1);
+        assertClose("custom trend gain", c.getTrendCorrectionGain(), 0.1);
+
+        c.setBrownoutCap(0.4);
+        assertClose("custom brownout cap", c.getBrownoutCap(), 0.4);
+
+        c.setDriveCurve(VoltageCompensator.DriveCurve.LINEAR);
+        assertEqual("custom drive curve", c.getDriveCurve(), VoltageCompensator.DriveCurve.LINEAR);
+    }
+
+    private static void testParameterValidation() {
+        VoltageCompensator c = new VoltageCompensator();
+
+        assertThrows("invalid nominal voltage (<=0)", () -> c.setNominalVoltage(0.0));
+        assertThrows("invalid brownout threshold (<=0)", () -> c.setBrownoutThreshold(-1.0));
+        assertThrows("invalid max sag comp (<1.0)", () -> c.setMaxSagCompensation(0.9));
+        assertThrows("invalid max servo comp (<1.0)", () -> c.setMaxServoCompensation(0.5));
+        assertThrows("invalid trend gain (<0)", () -> c.setTrendCorrectionGain(-0.01));
+        assertThrows("invalid brownout cap (<0)", () -> c.setBrownoutCap(-0.1));
+        assertThrows("invalid brownout cap (>1)", () -> c.setBrownoutCap(1.1));
+        assertThrows("invalid drive curve (null)", () -> c.setDriveCurve(null));
+    }
+
+    private static void testDriveCurveExponential() {
+        VoltageCompensator c = new VoltageCompensator(VoltageCompensator.DriveCurve.EXPONENTIAL);
+        c.update(new FakeSensor(12.0));
+
+        // exp(0.5) - 1 / (e - 1) ≈ (1.64872127 - 1) / (2.718281828 - 1) ≈ 0.64872127 / 1.718281828 ≈ 0.37754
+        double expected = (Math.exp(0.5) - 1.0) / (Math.E - 1.0);
+        assertClose("exp drive curve at +0.5", c.compensateDrive(0.5), expected, 1e-5);
+        assertClose("exp drive curve at -0.5", c.compensateDrive(-0.5), -expected, 1e-5);
+        assertClose("exp drive curve at 0", c.compensateDrive(0.0), 0.0);
+        assertClose("exp drive curve at 1", c.compensateDrive(1.0), 1.0);
+    }
+
+    private static void testDriveCurveLinear() {
+        VoltageCompensator c = new VoltageCompensator(VoltageCompensator.DriveCurve.LINEAR);
+        c.update(new FakeSensor(12.0));
+
+        assertClose("linear drive curve at +0.5", c.compensateDrive(0.5), 0.5);
+        assertClose("linear drive curve at -0.5", c.compensateDrive(-0.5), -0.5);
+    }
+
+    private static void testCustomBrownoutCap() {
+        VoltageCompensator c = new VoltageCompensator(VoltageCompensator.DriveCurve.LINEAR);
+        c.setBrownoutCap(0.25); // cap at 25% instead of 50%
+        c.update(new FakeSensor(10.0)); // active brownout at 10.0V (< 10.5V)
+
+        // factor = 12/10 = 1.2
+        // compensated drive = 1.0 * 1.2 * 0.25 = 0.3
+        assertClose("custom brownout cap 0.25 on drive", c.compensateDrive(1.0), 0.3);
+        assertClose("custom brownout cap 0.25 on motor", c.compensateMotor(1.0), 0.3);
+    }
+
+    private static void testBatteryStatisticsTracking() {
+        VoltageCompensator c = new VoltageCompensator();
+        assertClose("initial min voltage default", c.getMinVoltage(), 12.0);
+        assertClose("initial max voltage default", c.getMaxVoltage(), 12.0);
+        assertEqual("initial sample count", c.getSampleCount(), 0L);
+
+        c.update(new FakeSensor(11.5));
+        c.update(new FakeSensor(13.2));
+        c.update(new FakeSensor(10.1));
+
+        assertClose("tracked raw voltage", c.getRawVoltage(), 10.1);
+        assertClose("tracked min voltage", c.getMinVoltage(), 10.1);
+        assertClose("tracked max voltage", c.getMaxVoltage(), 13.2);
+        assertEqual("tracked sample count", c.getSampleCount(), 3L);
+    }
+
+    private static void testLogTelemetryHelper() {
+        VoltageCompensator c = new VoltageCompensator();
+        FakeTelemetry t = new FakeTelemetry();
+        c.update(new FakeSensor(11.8), t);
+        c.logTelemetry(t);
+
+        assertHas("telemetry raw", t.has("Voltage (raw)"), "Voltage (raw)");
+        assertHas("telemetry smoothed", t.has("Voltage (smoothed)"), "Voltage (smoothed)");
+        assertHas("telemetry min/max", t.has("Voltage (min/max)"), "Voltage (min/max)");
+        assertHas("telemetry trend", t.has("Trend"), "Trend");
+        assertHas("telemetry comp factor", t.has("Comp factor"), "Comp factor");
+        assertHas("telemetry brownout", t.has("Brownout"), "Brownout");
     }
 
     private static void report() {

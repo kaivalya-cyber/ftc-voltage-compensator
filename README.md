@@ -17,8 +17,12 @@ An adaptive battery-voltage compensation system for FTC TeleOp periodic loops. I
 
 - Reads the Control Hub's voltage sensor every loop cycle.
 - Maintains a rolling average (20 samples) for smoothing and a longer buffered trend (100 samples, ~3.3 s at 30 Hz) fitted with linear regression to predict sag direction.
-- Computes a compensation factor `NOMINAL_VOLTAGE / smoothedVoltage` plus a small predictive trend correction, clipped to a safe maximum.
-- Detects brownout and caps all motor power at 50% below the threshold.
+- Computes a compensation factor `nominalVoltage / smoothedVoltage` plus a small predictive trend correction, clipped to a safe maximum.
+- Detects brownout and caps all motor power at configurable percentage (default 50%) below the threshold.
+- Supports dynamic tuning parameter setters (`setNominalVoltage`, `setBrownoutThreshold`, `setBrownoutCap`, etc.).
+- Supports flexible drive curves (`LINEAR`, `CUBIC`, `EXPONENTIAL`).
+- Tracks battery health statistics (`minVoltage`, `maxVoltage`, `sampleCount`, `rawVoltage`).
+- Provides `logTelemetry(telemetry)` helper for standard op-mode output.
 
 ## Files
 
@@ -32,7 +36,8 @@ An adaptive battery-voltage compensation system for FTC TeleOp periodic loops. I
 ```java
 // In your OpMode:
 batterySensor = hardwareMap.voltageSensor.iterator().next();
-VoltageCompensator compensator = new VoltageCompensator(true); // true = cubic drive curve
+VoltageCompensator compensator = new VoltageCompensator(VoltageCompensator.DriveCurve.CUBIC);
+compensator.setBrownoutThreshold(10.8); // Custom configuration if desired
 
 while (opModeIsActive()) {
     compensator.update(batterySensor, telemetry);
@@ -45,6 +50,8 @@ while (opModeIsActive()) {
     // Position servos — DO NOT compensate; their internal PID handles voltage variation.
     // Continuous-rotation servos — call compensateServo(...) with the narrower cap.
     intakeServo.setPower(compensator.compensateServo(intakePower));
+
+    compensator.logTelemetry(telemetry);
 }
 ```
 
@@ -52,16 +59,17 @@ while (opModeIsActive()) {
 
 All tuning constants live at the top of `VoltageCompensator.java`:
 
-| Constant | Default | Meaning |
-|----------|---------|---------|
-| `NOMINAL_VOLTAGE`         | 12.0 V | Battery voltage we design around |
-| `BROWNOUT_THRESHOLD`       | 10.5 V | Below this, motor power is capped at 50% |
-| `MAX_SAG_COMPENSATION`    | 1.4    | Hard ceiling on the boost factor |
-| `MAX_SERVO_COMPENSATION`  | 1.15   | Tighter ceiling for servos (avoids jitter) |
-| `ROLLING_WINDOW_SIZE`     | 20     | Voltage-smoothing circular buffer |
-| `TREND_WINDOW_SIZE`       | 100    | Samples fed into the linear-regression slope |
-| `TREND_CORRECTION_GAIN`   | 0.08   | How aggressively the trend boosts preemptively |
-| `SAMPLES_PER_SECOND`      | 30     | Update this if your loop runs at a different rate |
+| Constant / Field | Default | Setter Method | Meaning |
+|------------------|---------|---------------|---------|
+| `DEFAULT_NOMINAL_VOLTAGE`         | 12.0 V | `setNominalVoltage(...)` | Battery voltage we design around |
+| `DEFAULT_BROWNOUT_THRESHOLD`       | 10.5 V | `setBrownoutThreshold(...)` | Below this, motor power is capped |
+| `DEFAULT_BROWNOUT_CAP`             | 0.5    | `setBrownoutCap(...)` | Scale factor applied during brownout |
+| `DEFAULT_MAX_SAG_COMPENSATION`    | 1.4    | `setMaxSagCompensation(...)` | Hard ceiling on the boost factor |
+| `DEFAULT_MAX_SERVO_COMPENSATION`  | 1.15   | `setMaxServoCompensation(...)` | Tighter ceiling for servos (avoids jitter) |
+| `DEFAULT_TREND_CORRECTION_GAIN`   | 0.08   | `setTrendCorrectionGain(...)` | How aggressively the trend boosts preemptively |
+| `ROLLING_WINDOW_SIZE`     | 20     | N/A | Voltage-smoothing circular buffer |
+| `TREND_WINDOW_SIZE`       | 100    | N/A | Samples fed into the linear-regression slope |
+| `SAMPLES_PER_SECOND`      | 30     | N/A | Update this constant if your loop runs at a different rate |
 
 ## Notes
 

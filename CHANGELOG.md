@@ -7,6 +7,15 @@ and this project roughly adheres to [Semantic Versioning](https://semver.org/).
 We use 5xx version numbers (v500.x) by convention so the project's revisions
 stay one major-version ahead of any specific FTC SDK binding.
 
+## [Unreleased]
+
+### Added
+- Configurable tuning parameters with dynamic getters and setters with validation (`setNominalVoltage`, `setBrownoutThreshold`, `setMaxSagCompensation`, `setMaxServoCompensation`, `setTrendCorrectionGain`, `setBrownoutCap`).
+- `DriveCurve` enum supporting `LINEAR`, `CUBIC`, and `EXPONENTIAL` shaping modes.
+- Battery health statistics tracking (`getRawVoltage`, `getMinVoltage`, `getMaxVoltage`, `getSampleCount`).
+- `logTelemetry(Telemetry telemetry)` helper method for writing standardized telemetry outputs.
+- Comprehensive unit tests covering all new features and validation logic in `VoltageCompensatorTest`.
+
 ## [v500.38.0] - 2026-06-22
 
 ### Added
